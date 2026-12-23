@@ -30,10 +30,15 @@ struct GlideHome: View {
     @State private var usingCode = false
     @State private var copied = false
     @AppStorage("skydive.shareConsent.v2") private var shareConsent = false
+    @AppStorage("skydive.startMuted") private var startMuted = false
     @State private var share = false
     @State private var problem = ""
     @State private var showReply = false
     @State private var inbox = ReplyInbox.shared
+    @State private var draft = ""
+    @State private var queuedPrompt: String?
+    @State private var queuedMute: Bool?
+    @FocusState private var typing: Bool
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var textSize
@@ -54,6 +59,7 @@ struct GlideHome: View {
                 case .progress: return "Working"
                 }
             }
+            if live.micMuted { return "Text mode" }
             return live.audioReady ? "Listening" : "Connecting…"
         }
         if live.active { return "Connecting…" }
@@ -81,31 +87,75 @@ struct GlideHome: View {
     }
 
     private func handleShortcut() {
-        guard phase == .active, SkydiveLaunch.shared.consume() else { return }
-        guard !live.active, reconnect == nil, !account.busy, !setup, !authorize,
-              !share, !inbox.presented, page == nil else { return }
+        guard phase == .active, let request = SkydiveLaunch.shared.consume() else { return }
+        guard !account.busy, !setup, !authorize, !share, page == nil else { return }
         if settings {
             settings = false
-            problem = "Settings closed. Tap Start session when you’re ready."
+            if request.prompt == nil {
+                problem = "Settings closed. Tap Start session when you’re ready."
+                return
+            }
+        }
+        if inbox.presented { inbox.presented = false }
+        account.restoreIfNeeded()
+        let prompt = request.prompt
+        let desiredMute = request.muteMic ?? startMuted
+        if live.connected {
+            if let mute = request.muteMic { live.setMicMuted(mute) }
+            if live.paused { live.resumeFromButton(model) }
+            if let prompt {
+                typing = false
+                live.queueText(prompt, muteMic:request.muteMic)
+            }
             return
         }
-        account.restoreIfNeeded()
-        beginSharing()
+        if reconnect != nil || live.active {
+            if let prompt {
+                queuedPrompt = prompt
+                queuedMute = desiredMute
+                live.queueText(prompt, muteMic:request.muteMic)
+            }
+            return
+        }
+        beginSharing(initialPrompt:prompt, muted:desiredMute)
     }
 
-    private func beginSharing() {
+    private func beginSharing(initialPrompt: String? = nil, muted: Bool? = nil) {
+        let chosenMute = muted ?? startMuted
         if !account.signedIn { usingCode = false; authorize = true }
         else if !canStart { setup = true }
-        else if shareConsent { startSession() }
-        else { share = true }
+        else if shareConsent { startSession(initialPrompt:initialPrompt, muted:chosenMute) }
+        else {
+            queuedPrompt = initialPrompt
+            queuedMute = chosenMute
+            share = true
+        }
     }
 
-    private func startSession() {
+    private func submitDraft() {
+        let text = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draft = ""
+        typing = false
+        if live.connected {
+            if live.paused { live.resumeFromButton(model) }
+            live.queueText(text)
+        } else if reconnect != nil || live.active {
+            queuedPrompt = text
+            live.queueText(text)
+        } else {
+            beginSharing(initialPrompt:text, muted:startMuted)
+        }
+    }
+
+    private func startSession(initialPrompt: String? = nil, muted: Bool? = nil) {
         guard reconnect == nil, !live.active, account.signedIn else { return }
         problem = ""
+        queuedPrompt = initialPrompt
+        queuedMute = muted ?? startMuted
         let tap = ProcessInfo.processInfo.systemUptime
         reconnect = Task { @MainActor in
-            defer { reconnect = nil }
+            defer { reconnect = nil; queuedPrompt = nil; queuedMute = nil }
             do {
                 guard !Task.isCancelled else { return }
                 let meter = Task { await account.usage() }
@@ -116,8 +166,14 @@ struct GlideHome: View {
                     if !model.closing { await model.stop() }
                     return
                 }
-                live.start(model,account,meter:meter,tappedAt:tap)
+                let promptToSend = queuedPrompt
+                let muteToUse = queuedMute ?? startMuted
+                queuedPrompt = nil
+                queuedMute = nil
+                live.start(model,account,meter:meter,tappedAt:tap,initialPrompt:promptToSend,muted:muteToUse)
             } catch {
+                queuedPrompt = nil
+                queuedMute = nil
                 guard !Task.isCancelled else { return }
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
@@ -157,14 +213,14 @@ struct GlideHome: View {
                         }.accessibilityLabel("Settings")
                         .padding(.top,14).disabled(live.active || account.busy || reconnect != nil)
                     }
-                Spacer(minLength:compact ? 12 : 30)
-                let d = min(orbSize,geo.size.width*0.46,geo.size.height*(compact ? 0.15 : 0.25))
-                SkydiveBloom(size:d,listening:live.streaming,
-                             visible:!setup && !settings && page == nil && !share && !authorize)
+                Spacer(minLength:compact || typing ? 8 : 30)
+                let d = min(orbSize,geo.size.width*0.46,geo.size.height*(typing ? 0.09 : (compact ? 0.15 : 0.25)))
+                SkydiveBloom(size:d,listening:live.streaming && !live.micMuted,
+                             visible:!typing && !setup && !settings && page == nil && !share && !authorize)
                     .scaleEffect(reduceMotion ? 1 : (live.streaming ? 1.055 : (live.active || reconnect != nil ? 0.96 : 1)))
                     .animation(reduceMotion ? nil : .spring(duration:0.45,bounce:0.19),value:live.streaming)
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.22),value:live.active || reconnect != nil)
-                Text(title).font(.system(size:30,weight:.bold)).tracking(-0.9).padding(.top,compact ? 16 : 40)
+                Text(title).font(.system(size:typing ? 24 : 30,weight:.bold)).tracking(-0.9).padding(.top,compact || typing ? 12 : 40)
                     .contentTransition(.opacity)
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.2),value:title)
                 Text(verbatim:subtitle)
@@ -195,13 +251,33 @@ struct GlideHome: View {
                     ProgressView().padding(.top,16)
                 }
                 if live.connected {
+                    HStack(spacing:10) {
+                        Button {
+                            if live.paused { live.resumeFromButton(model) } else { live.pause() }
+                        } label: {
+                            Label(live.needsUnmute ? "Unmute and resume" : live.paused ? "Resume" : "Pause",systemImage:live.paused ? "play.fill" : "pause.fill")
+                                .font(.subheadline.weight(.semibold)).padding(.horizontal,18).frame(minHeight:44)
+                                .background(.white.opacity(0.85),in:Capsule())
+                        }.buttonStyle(.plain)
+                        Button {
+                            live.setMicMuted(!live.micMuted)
+                        } label: {
+                            Label(live.micMuted ? "Mic muted" : "Mute mic",systemImage:live.micMuted ? "mic.slash.fill" : "mic.fill")
+                                .font(.subheadline.weight(.semibold)).padding(.horizontal,18).frame(minHeight:44)
+                                .foregroundStyle(live.micMuted ? .white : ink)
+                                .background(live.micMuted ? blue : Color.white.opacity(0.85),in:Capsule())
+                        }.buttonStyle(.plain)
+                    }.padding(.top,typing ? 12 : 20)
+                } else if !live.active && reconnect == nil && !account.busy && account.signedIn && canStart {
                     Button {
-                        if live.paused { live.resumeFromButton(model) } else { live.pause() }
+                        startMuted.toggle()
                     } label: {
-                        Label(live.needsUnmute ? "Unmute and resume" : live.paused ? "Resume" : "Pause",systemImage:live.paused ? "play.fill" : "pause.fill")
-                            .font(.subheadline.weight(.semibold)).padding(.horizontal,20).frame(minHeight:46)
-                            .background(.white.opacity(0.85),in:Capsule())
-                    }.buttonStyle(.plain).padding(.top,22)
+                        Label(startMuted ? "Text only (Mic muted)" : "Voice + Text (Mic on)",
+                              systemImage:startMuted ? "mic.slash.fill" : "mic.fill")
+                            .font(.subheadline.weight(.medium)).padding(.horizontal,16).frame(minHeight:40)
+                            .foregroundStyle(startMuted ? .white : ink)
+                            .background(startMuted ? blue : Color.white.opacity(0.82),in:Capsule())
+                    }.buttonStyle(.plain).padding(.top,typing ? 10 : 18)
                 }
                 if !live.active && !account.busy && reconnect == nil {
                     if !problem.isEmpty { Text(problem).foregroundStyle(.red).padding(.top,16) }
@@ -242,13 +318,14 @@ struct GlideHome: View {
                         .font(.subheadline).padding(.top,16)
                 }
                 if live.streaming {
-                    Label("Sharing screen and microphone with OpenAI",systemImage:"dot.radiowaves.left.and.right")
-                        .font(.footnote).foregroundStyle(ink.opacity(0.75)).padding(.top,18)
+                    Label(live.micMuted ? "Sharing screen with OpenAI · Mic muted" : "Sharing screen and microphone with OpenAI",
+                          systemImage:live.micMuted ? "mic.slash" : "dot.radiowaves.left.and.right")
+                        .font(.footnote).foregroundStyle(ink.opacity(0.75)).padding(.top,14)
                 } else if !live.active && account.signedIn && canStart && reconnect == nil {
                     Text("Pause or stop anytime").font(.footnote).foregroundStyle(ink.opacity(0.67))
-                        .padding(.top,18)
+                        .padding(.top,14)
                 }
-                Color.clear.frame(height:compact ? 12 : 30).accessibilityHidden(true)
+                Color.clear.frame(height:compact || typing ? 8 : 20).accessibilityHidden(true)
             }.padding(.horizontal,24)
             if textSize.isAccessibilitySize {
                 ScrollView { content.frame(minHeight:geo.size.height) }
@@ -258,6 +335,39 @@ struct GlideHome: View {
             }
         }
         .multilineTextAlignment(.center).foregroundStyle(ink).tint(blue)
+        .safeAreaInset(edge:.bottom) {
+            if account.signedIn && canStart && !account.busy {
+                HStack(spacing:8) {
+                    TextField(live.connected ? "Type an instruction…" : "Type to start & send…",text:$draft,axis:.vertical)
+                        .lineLimit(1...3)
+                        .focused($typing)
+                        .submitLabel(.send)
+                        .multilineTextAlignment(.leading)
+                        .onSubmit { submitDraft() }
+                        .onChange(of:draft) { _, value in
+                            if value.hasSuffix("\n") { submitDraft() }
+                        }
+                        .padding(.leading,16).padding(.vertical,11)
+                    Button(action:submitDraft) {
+                        Image(systemName:"arrow.up")
+                            .font(.system(size:16,weight:.bold))
+                            .foregroundStyle(.white)
+                            .frame(width:36,height:36)
+                            .background(blue,in:Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    .opacity(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? 0.35 : 1)
+                    .padding(.trailing,5)
+                    .accessibilityLabel("Send instruction")
+                }
+                .background(.white.opacity(0.94),in:RoundedRectangle(cornerRadius:24,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:24,style:.continuous).stroke(ink.opacity(0.12),lineWidth:1))
+                .shadow(color:blue.opacity(0.08),radius:10,y:4)
+                .frame(maxWidth:380)
+                .padding(.horizontal,24).padding(.bottom,8)
+            }
+        }
         .background(LinearGradient(colors:[Color(red:0.88,green:0.94,blue:1),Color(red:0.98,green:0.99,blue:1)],startPoint:.top,endPoint:.bottom).ignoresSafeArea())
         .preferredColorScheme(.light)
         .sensoryFeedback(.impact(weight:.light,intensity:0.75),trigger:live.connected) { was, now in !was && now }
@@ -316,14 +426,20 @@ struct GlideHome: View {
             Text("Sign in on OpenAI’s page. You may see Codex access. This client is unofficial and saves your sign-in in this iPhone’s Keychain until you sign out. Your screen and microphone stay off during sign-in.")
         }
         .alert("Share screen and microphone?",isPresented:$share) {
-            Button("Start listening") { shareConsent = true; startSession() }
-            Button("Cancel",role:.cancel) {}
+            Button("Start listening") {
+                shareConsent = true
+                startSession(initialPrompt:queuedPrompt, muted:queuedMute)
+            }
+            Button("Cancel",role:.cancel) {
+                queuedPrompt = nil
+                queuedMute = nil
+            }
         } message: {
             Text("When you tap Start or run the Start Skydive shortcut, your screen and microphone, including visible notifications, will stream to OpenAI. Sharing continues when you return here until you tap Pause or Stop.")
         }
         .onChange(of:SkydiveLaunch.shared.pending,initial:true) { _,_ in handleShortcut() }
         .onChange(of:phase) { _, phase in
-            if phase == .background { reconnect?.cancel(); live.background(true) }
+            if phase == .background { typing = false; reconnect?.cancel(); live.background(true) }
             if phase == .active { account.restoreIfNeeded(); live.background(false) }
             model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming)
             if phase == .active { handleShortcut() }

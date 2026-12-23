@@ -183,6 +183,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var shareAfter = Date.distantFuture
 
     private(set) var paused = false
+    private(set) var micMuted = false
+    private(set) var lastTypedPrompt = ""
+    private var pendingPrompt: String?
+    private var sessionCreated = false
+    private var promptFallback: Task<Void,Never>?
     private(set) var failedInputs = 0
     private var transition = UUID()
     private var microphone: RTCAudioTrack?
@@ -219,6 +224,82 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     private(set) var needsUnmute = false
 
+    func setMicMuted(_ muted: Bool) {
+        guard micMuted != muted else { return }
+        micMuted = muted
+        capture?.muted = muted
+        if streaming {
+            if muted {
+                quietInput = false
+                audioReady = true
+                if note == nil { activity.update(.sharing) }
+                message = "Mic muted · Type an instruction."
+            } else {
+                monitorAudio()
+            }
+        }
+    }
+
+    func queueText(_ text: String, muteMic: Bool? = nil) {
+        let words = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        if let muteMic { setMicMuted(muteMic) }
+        guard !words.isEmpty else { return }
+        if connected, streaming, sessionCreated, frameTime > shareAfter, sendText(words) { return }
+        pendingPrompt = words
+        if connected, streaming {
+            schedulePendingPromptFlush()
+        }
+    }
+
+    @discardableResult
+    func sendText(_ text: String) -> Bool {
+        let words = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !words.isEmpty, words.utf8.count <= 4000,
+              connected, streaming, channel?.readyState == .open else { return false }
+        let payload: [String:Any] = [
+            "type":"input.text.append",
+            "event_id":UUID().uuidString,
+            "submission_id":UUID().uuidString,
+            "source":"typed",
+            "text":words
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject:payload),
+              channel?.sendData(RTCDataBuffer(data:data,isBinary:false)) == true else { return false }
+        pendingPrompt = nil
+        promptFallback?.cancel()
+        promptFallback = nil
+        lastTypedPrompt = words
+        lastHelp = nil
+        if note?.kind == .help { display(nil) }
+        message = "Sent: \(words)"
+        return true
+    }
+
+    private func flushPendingPrompt() {
+        guard let prompt = pendingPrompt else { return }
+        if sendText(prompt) {
+            pendingPrompt = nil
+        }
+    }
+
+    private func schedulePendingPromptFlush() {
+        promptFallback?.cancel()
+        guard pendingPrompt != nil else { return }
+        let id = generation
+        promptFallback = Task { [weak self] in
+            for _ in 0..<30 {
+                do { try await Task.sleep(for:.milliseconds(100)) } catch { return }
+                guard !Task.isCancelled, let self, self.generation == id, self.connected, self.streaming else { return }
+                if self.sessionCreated && self.frameTime > self.shareAfter {
+                    self.flushPendingPrompt()
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.generation == id, self.connected, self.streaming else { return }
+            self.flushPendingPrompt()
+        }
+    }
+
     func resumeFromButton(_ model: ProbeModel) {
         guard paused else { return }
         if needsUnmute {
@@ -242,6 +323,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             else { try Self.activateAudio() }
         } catch { audioFailed(); return }
         microphone?.isEnabled = true
+        capture?.muted = micMuted
         guard capture?.startCapture() == true else {
             recordInput()
             audioFailed()
@@ -251,9 +333,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         acceptingNotesSince = ProcessInfo.processInfo.systemUptime
         issue = nil
         activity.ensureActive()
-        activity.update(.ready)
+        activity.update(micMuted ? .sharing : .ready)
         if let capture { activity.follow(capture) }
         monitorAudio()
+        if pendingPrompt != nil { schedulePendingPromptFlush() }
     }
 
     private func recordInput() {
@@ -268,12 +351,14 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     private func monitorAudio() {
         audioMonitor?.cancel()
-        audioReady = false
+        audioReady = micMuted
         quietInput = false
-        message = "Starting the microphone…"
+        message = micMuted ? "Mic muted · Type an instruction." : "Starting the microphone…"
+        if micMuted && note == nil { activity.update(.sharing) }
         guard let pc = peer else { return }
+        let monitorStart = ProcessInfo.processInfo.systemUptime
         audioMonitor = Task {
-            var health = AudioHealth(now:ProcessInfo.processInfo.systemUptime)
+            var health = AudioHealth(now:monitorStart)
             while !Task.isCancelled && streaming {
                 do { try await Task.sleep(for:.milliseconds(audioReady ? 500 : (quietInput ? 400 : 125))) } catch { return }
                 guard !Task.isCancelled, streaming, peer === pc else { return }
@@ -288,6 +373,21 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
                 guard !Task.isCancelled, streaming, peer === pc else { return }
                 recordInput()
+                if micMuted {
+                    diagnostics.media(audio:counters.audioPackets,video:counters.videoPackets,
+                                      seconds:counters.sampledSeconds,energy:counters.energy)
+                    if counters.reportsVideo && counters.videoPackets == 0 &&
+                       ProcessInfo.processInfo.systemUptime - monitorStart >= 8 {
+                        stop("Your screen wasn’t sending. Start a new session to retry.", .connectionFailed)
+                        return
+                    }
+                    if !audioReady {
+                        audioReady = true
+                        if note == nil { activity.update(.sharing) }
+                        quietInput = false
+                    }
+                    continue
+                }
                 if AVAudioApplication.shared.isInputMuted {
                     pause()
                     issue = .muted
@@ -414,6 +514,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         needsUnmute = false
         active = false; connected = false; generation = UUID()
         armed = false; paused = false
+        micMuted = false; lastTypedPrompt = ""; pendingPrompt = nil; sessionCreated = false
+        promptFallback?.cancel(); promptFallback = nil
         audioMonitor?.cancel(); audioMonitor = nil; audioReady = false
         microphone?.isEnabled = false; microphone = nil
         transition = UUID()
@@ -441,13 +543,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         message = end == .stopped || end == .hangup ? "" : reason
     }
 
-    func start(_ model: ProbeModel, _ account: GlideAccount, meter: Task<AccountUsage?,Never>, tappedAt: Double) {
+    func start(_ model: ProbeModel, _ account: GlideAccount, meter: Task<AccountUsage?,Never>, tappedAt: Double, initialPrompt: String? = nil, muted: Bool = false) {
         guard !active, model.canArmControlDemo, let session = model.session,
               let frame = model.latestFrame, frame.image.height > frame.image.width else {
             message = "Connect your iPhone in portrait first."; return
         }
         active = true; message = "Connecting…"; device = session
         frameModel = model
+        micMuted = muted
+        sessionCreated = false
+        lastTypedPrompt = ""
+        if let prompt = initialPrompt?.trimmingCharacters(in:.whitespacesAndNewlines), !prompt.isEmpty {
+            pendingPrompt = prompt
+        } else {
+            pendingPrompt = nil
+        }
+        promptFallback?.cancel(); promptFallback = nil
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
         failedLaunches.removeAll()
@@ -741,6 +852,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             return
         }
         switch event["type"] as? String {
+        case "session.created":
+            sessionCreated = true
+            if pendingPrompt != nil { schedulePendingPromptFlush() }
+            return
+        case "input.accepted":
+            return
         case "computer.safety.started": cancelContact(); checking = true; return
         case "computer.safety.finished":
             guard event["outcome"] as? String != "blocked" else { failure = .safetyBlocked; throw GlideError("OpenAI blocked the action.") }

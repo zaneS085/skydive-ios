@@ -12,7 +12,7 @@ enum { Rate = 48000, Capacity = 8192 };
     RTCAudioDeviceDeliverRecordedDataBlock _deliver;
     RTCAudioDeviceGetPlayoutDataBlock _play;
     BOOL _inputReady, _outputReady;
-    atomic_bool _recording, _playing, _sharing, _signal;
+    atomic_bool _recording, _playing, _sharing, _signal, _muted;
     atomic_ulong _received, _sent;
     atomic_int _status;
     Waveform _wave;
@@ -29,10 +29,15 @@ static OSStatus capture(void *context, AudioUnitRenderActionFlags *flags,
     OSStatus rc = AudioUnitRender(d->_unit,flags,time,1,count,&input);
     if (rc != noErr) { atomic_store(&d->_status,rc); return noErr; }
     atomic_fetch_add(&d->_received,count);
-    atomic_store_explicit(&d->_snapshot,waveformAppend(&d->_wave,d->_pcm,count),memory_order_relaxed);
-    if (!atomic_load(&d->_signal)) {
-        for (UInt32 i = 0; i < count; i++) {
-            if (d->_pcm[i] > 3 || d->_pcm[i] < -3) { atomic_store(&d->_signal,true); break; }
+    if (atomic_load(&d->_muted)) {
+        memset(d->_pcm,0,count*sizeof(int16_t));
+        atomic_store_explicit(&d->_snapshot,0,memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&d->_snapshot,waveformAppend(&d->_wave,d->_pcm,count),memory_order_relaxed);
+        if (!atomic_load(&d->_signal)) {
+            for (UInt32 i = 0; i < count; i++) {
+                if (d->_pcm[i] > 3 || d->_pcm[i] < -3) { atomic_store(&d->_signal,true); break; }
+            }
         }
     }
     if (atomic_load(&d->_sharing) && atomic_load(&d->_recording)) {
@@ -121,6 +126,11 @@ static OSStatus playback(void *context, AudioUnitRenderActionFlags *flags,
     memset(_pcm,0,sizeof(_pcm));
 }
 - (void)dealloc { [self stopCapture]; }
+- (BOOL)muted { return atomic_load(&_muted); }
+- (void)setMuted:(BOOL)muted {
+    atomic_store(&_muted,muted);
+    if (muted) atomic_store_explicit(&_snapshot,0,memory_order_relaxed);
+}
 - (uint64_t)waveformSnapshot { return atomic_load_explicit(&_snapshot,memory_order_relaxed); }
 - (NSUInteger)inputFrames { return atomic_load(&_received); }
 - (NSUInteger)deliveredFrames { return atomic_load(&_sent); }
