@@ -13,6 +13,7 @@ import Observation
 
     static let shared = SkydiveLaunch()
     private(set) var pending: Request?
+    @ObservationIgnored weak var activeLive: GlideLive?
 
     func request(prompt: String? = nil, muteMic: Bool? = nil) {
         let trimmed = prompt?.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -23,6 +24,12 @@ import Observation
         guard let pending else { return nil }
         self.pending = nil
         return (0...15).contains(-pending.at.timeIntervalSinceNow) ? pending : nil
+    }
+
+    func deliverInBackground(prompt: String, muteMic: Bool) -> Bool {
+        guard let live = activeLive, live.connected, live.streaming else { return false }
+        live.scheduleBackgroundText(prompt, muteMic:muteMic)
+        return true
     }
 }
 
@@ -40,8 +47,8 @@ struct StartSkydiveIntent: AppIntent {
 
 struct SendSkydiveTextIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask Skydive (Text)"
-    static let description = IntentDescription("Send a typed instruction to Skydive without speaking. Starts a session automatically if one is not running.")
-    static var supportedModes: IntentModes { .foreground(.immediate) }
+    static let description = IntentDescription("Send a typed instruction to Skydive in the background when a session is active, or open Skydive to start one automatically.")
+    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
 
     @Parameter(
@@ -65,7 +72,15 @@ struct SendSkydiveTextIntent: AppIntent {
     }
 
     @MainActor func perform() async throws -> some IntentResult {
-        SkydiveLaunch.shared.request(prompt:instruction, muteMic:muteMicrophone)
+        let trimmed = instruction.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .result() }
+        if SkydiveLaunch.shared.deliverInBackground(prompt:trimmed, muteMic:muteMicrophone) {
+            return .result()
+        }
+        SkydiveLaunch.shared.request(prompt:trimmed, muteMic:muteMicrophone)
+        if systemContext.currentMode.canContinueInForeground {
+            try await continueInForeground(alwaysConfirm:false)
+        }
         return .result()
     }
 }

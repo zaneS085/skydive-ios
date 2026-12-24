@@ -188,6 +188,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var pendingPrompt: String?
     private var sessionCreated = false
     private var promptFallback: Task<Void,Never>?
+    private var backgroundSendTask: Task<Void,Never>?
     private(set) var failedInputs = 0
     private var transition = UUID()
     private var microphone: RTCAudioTrack?
@@ -251,6 +252,21 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         }
     }
 
+    // Wait briefly after a background Shortcut returns so the system input
+    // banner finishes dismissing before OpenAI inspects the current screen.
+    func scheduleBackgroundText(_ text: String, muteMic: Bool) {
+        let words = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        setMicMuted(muteMic)
+        guard !words.isEmpty else { return }
+        backgroundSendTask?.cancel()
+        let id = generation
+        backgroundSendTask = Task { [weak self] in
+            do { try await Task.sleep(for:.milliseconds(350)) } catch { return }
+            guard !Task.isCancelled, let self, self.generation == id, self.connected, self.streaming else { return }
+            self.queueText(words)
+        }
+    }
+
     @discardableResult
     func sendText(_ text: String) -> Bool {
         let words = text.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -271,6 +287,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         lastTypedPrompt = words
         lastHelp = nil
         if note?.kind == .help { display(nil) }
+        if leftApp { display(SessionNote(.progress,"Working on your request…")) }
         message = "Sent: \(words)"
         return true
     }
@@ -513,9 +530,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         if let usageAccount { diagnostics.measureEnd(usageAccount) }
         needsUnmute = false
         active = false; connected = false; generation = UUID()
+        if SkydiveLaunch.shared.activeLive === self { SkydiveLaunch.shared.activeLive = nil }
         armed = false; paused = false
         micMuted = false; lastTypedPrompt = ""; pendingPrompt = nil; sessionCreated = false
         promptFallback?.cancel(); promptFallback = nil
+        backgroundSendTask?.cancel(); backgroundSendTask = nil
         audioMonitor?.cancel(); audioMonitor = nil; audioReady = false
         microphone?.isEnabled = false; microphone = nil
         transition = UUID()
@@ -549,6 +568,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             message = "Connect your iPhone in portrait first."; return
         }
         active = true; message = "Connecting…"; device = session
+        SkydiveLaunch.shared.activeLive = self
         frameModel = model
         micMuted = muted
         sessionCreated = false
@@ -559,6 +579,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             pendingPrompt = nil
         }
         promptFallback?.cancel(); promptFallback = nil
+        backgroundSendTask?.cancel(); backgroundSendTask = nil
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
         failedLaunches.removeAll()
