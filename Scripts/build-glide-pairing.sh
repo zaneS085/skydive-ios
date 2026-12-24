@@ -91,7 +91,100 @@ async fn read_probe_frame(
 ('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();
     emitter.pairing_code(code.to_string())?;'''),
-('let mut host = PairableHost::new(socket, host_info);','let mut host = PairableHost::new(socket, host_info).with_code(code);')])
+('let mut host = PairableHost::new(socket, host_info);','let mut host = PairableHost::new(socket, host_info).with_code(code);'),
+# Keep the iOS software keyboard available: do not register a persistent virtual
+# USB keyboard in run_png_input_probe; route keyboard events over IndigoHidClient.
+('''    let keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),
+        universal_hid.create_keyboard_service(&KeyboardServiceConfiguration::default())).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;''',
+ '''    let keyboard_service_id: u64 = 0;'''),
+('''            InputReleaseAction::Keyboard => {
+                self.universal_hid
+                    .cancel_keyboard(self.keyboard_service_id, None)
+                    .await
+            }''',
+ '''            InputReleaseAction::Keyboard => {
+                if self.keyboard_service_id == 0 {
+                    for bit in 0..8u64 {
+                        let _ = self.indigo_hid.send_keyboard(0xE0 + bit, ButtonState::Up).await;
+                    }
+                    Ok(())
+                } else {
+                    self.universal_hid
+                        .cancel_keyboard(self.keyboard_service_id, None)
+                        .await
+                }
+            }'''),
+('''impl KeyboardStateSink for HidKeyboardStateSink<'_> {
+    async fn replace(&mut self, pressed: BTreeSet<KeyboardUsage>) -> Result<(), HidError> {
+        self.universal_hid
+            .set_keyboard_usages(self.keyboard_service_id, pressed, None)
+            .await
+    }
+}''',
+ '''impl KeyboardStateSink for HidKeyboardStateSink<'_> {
+    async fn replace(&mut self, pressed: BTreeSet<KeyboardUsage>) -> Result<(), HidError> {
+        self.universal_hid
+            .set_keyboard_usages(self.keyboard_service_id, pressed, None)
+            .await
+    }
+}
+
+struct IndigoKeyboardStateSink<'a> {
+    indigo_hid: &'a mut IndigoHidClient<Box<dyn idevice::ReadWrite>>,
+    active: BTreeSet<KeyboardUsage>,
+}
+
+impl KeyboardStateSink for IndigoKeyboardStateSink<'_> {
+    async fn replace(&mut self, pressed: BTreeSet<KeyboardUsage>) -> Result<(), HidError> {
+        let added: Vec<KeyboardUsage> = pressed.difference(&self.active).copied().collect();
+        for usage in added.iter().filter(|u| u.raw() >= 0xE0) {
+            self.indigo_hid
+                .send_keyboard(u64::from(usage.raw()), ButtonState::Down)
+                .await?;
+        }
+        for usage in added.iter().filter(|u| u.raw() < 0xE0) {
+            self.indigo_hid
+                .send_keyboard(u64::from(usage.raw()), ButtonState::Down)
+                .await?;
+        }
+        let removed: Vec<KeyboardUsage> = self.active.difference(&pressed).copied().collect();
+        for usage in removed.iter().filter(|u| u.raw() < 0xE0) {
+            self.indigo_hid
+                .send_keyboard(u64::from(usage.raw()), ButtonState::Up)
+                .await?;
+        }
+        for usage in removed.iter().filter(|u| u.raw() >= 0xE0) {
+            self.indigo_hid
+                .send_keyboard(u64::from(usage.raw()), ButtonState::Up)
+                .await?;
+        }
+        self.active = pressed;
+        Ok(())
+    }
+}'''),
+('''        ControlCommand::Keyboard(intent) => {
+            let mut sink = HidKeyboardStateSink {
+                universal_hid,
+                keyboard_service_id,
+            };
+            handle_keyboard_intent_with_sink(intent, cleanup, &mut sink).await
+        }''',
+ '''        ControlCommand::Keyboard(intent) => {
+            if keyboard_service_id == 0 {
+                let mut sink = IndigoKeyboardStateSink {
+                    indigo_hid,
+                    active: keyboard_usages(&cleanup.pressed_keys)?,
+                };
+                handle_keyboard_intent_with_sink(intent, cleanup, &mut sink).await
+            } else {
+                let mut sink = HidKeyboardStateSink {
+                    universal_hid,
+                    keyboard_service_id,
+                };
+                handle_keyboard_intent_with_sink(intent, cleanup, &mut sink).await
+            }
+        }''')])
 # The dependency in this build directory is the verified snapshot with the change above.
 p=Path('Scripts/build-protocol-xcframework.sh')
 s=p.read_text().replace('python3 "$REPOSITORY_ROOT/BuildSupport/bootstrap_idevice.py"','')
